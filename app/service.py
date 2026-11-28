@@ -362,9 +362,18 @@ def stats(db: Database) -> dict[str, Any]:
         digests_n = conn.execute("SELECT COUNT(*) c FROM digest_nodes").fetchone()["c"]
         repairs = conn.execute("SELECT COUNT(*) c FROM repair_applies").fetchone()["c"]
         orders_n = conn.execute("SELECT COUNT(*) c FROM orders").fetchone()["c"]
+        change_log_n = conn.execute("SELECT COUNT(*) c FROM change_log").fetchone()["c"]
+        archive_n = conn.execute("SELECT COUNT(*) c FROM change_log_archive").fetchone()["c"]
+        jobs_n = conn.execute("SELECT COUNT(*) c FROM recycle_jobs").fetchone()["c"]
+        running = conn.execute(
+            "SELECT * FROM recycle_jobs WHERE status='running' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+        freelist = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
         vers = {
             "global_version": Database.global_version(conn),
             "user_version": Database.user_version(conn),
+            "user_version_floor": int(Database.get_meta(conn, "user_version_floor", "0") or 0),
         }
     with _stats_lock:
         last = dict(LAST_WRITE_STATS)
@@ -376,6 +385,18 @@ def stats(db: Database) -> dict[str, Any]:
             "digest_nodes": digests_n,
             "repair_applies": repairs,
             "orders": orders_n,
+            "change_log": change_log_n,
+            "change_log_archive": archive_n,
+            "recycle_jobs": jobs_n,
+        },
+        "recycle": {
+            "running_job": dict(running) if running is not None else None,
+            "archived_rows": archive_n,
+        },
+        "sqlite_pages": {
+            "page_count": page_count,
+            "freelist_pages": freelist,
+            "reusable_pages": freelist,
         },
         "versions": vers,
         "last_product_write": last,

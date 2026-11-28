@@ -8,12 +8,14 @@ from fastapi import Body, FastAPI, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from . import digests, orders, orchestrator, peer, service
+from . import digests, orders, orchestrator, peer, recycle, service
 from .config import (
     DIGEST_READ_BUDGET,
+    KEEP_RECENT_MAX,
     MAX_DIFFERENCES,
     PRODUCT_MAX,
     PRODUCT_MIN,
+    STEP_ACCESS_BUDGET,
     settings,
 )
 from .db import db
@@ -32,7 +34,9 @@ app = FastAPI(
         "4. POST /sync 凭最新单补同步（发单后任一边另有改动则跳过）；\n"
         "5. POST /drill/lost-ack 演练门店已提交但确认丢失，再分别查门店实价/版本、中心单据状态；\n"
         "6. 重启单边或两边后 POST /orders/{id}/resume 凭原单续办（同单同商品只补写一次、不覆盖后改价）；\n"
-        "7. 中心确认且发单后无其他改动，单据 completed/restored，收银恢复查门店。"
+        "7. 中心确认且发单后无其他改动，单据 completed/restored，收银恢复查门店。\n"
+        "8. 本库流水回收：POST /recycle/jobs（keep_recent=0..64）受理，POST /recycle/jobs/{回收号}/advance 逐行推进，\n"
+        "   每步读+复制+删逐行访问≤64，单步失败可凭原回收号续推，回收不改全局/人工版本，腾出页回 freelist 复用。"
     ),
     version="1.0.0",
 )
@@ -66,6 +70,19 @@ async def peer_error_handler(_: Request, exc: peer.PeerError):
     )
 
 
+@app.exception_handler(recycle.RecycleError)
+async def recycle_error_handler(_: Request, exc: recycle.RecycleError):
+    content: dict[str, Any] = {
+        "ok": False,
+        "error": exc.code,
+        "code": exc.code,
+        "detail": exc.message,
+        "message": exc.message,
+    }
+    content.update(exc.extra)
+    return JSONResponse(status_code=exc.status_code, content=content)
+
+
 @app.exception_handler(ValueError)
 async def value_error_handler(_: Request, exc: ValueError):
     return JSONResponse(status_code=400, content={"ok": False, "error": "bad_request", "detail": str(exc), "message": str(exc)})
@@ -86,6 +103,8 @@ def root():
             "max_differences_for_order": MAX_DIFFERENCES,
             "digest_read_budget_total": DIGEST_READ_BUDGET,
             "max_digest_writes_per_product_change": 16,
+            "recycle_keep_recent_max": KEEP_RECENT_MAX,
+            "recycle_step_access_budget": STEP_ACCESS_BUDGET,
         },
         "endpoints": {
             "change_price": "POST /products/{product_id}/price",
@@ -100,6 +119,9 @@ def root():
             "drill_lost_ack": "POST /drill/lost-ack",
             "store_actual_alias": "GET /store/products/{product_id}/actual",
             "central_order_alias": "GET /central/orders/latest",
+            "recycle_start": "POST /recycle/jobs  body {keep_recent: 0..64}",
+            "recycle_advance": "POST /recycle/jobs/{job_id}/advance",
+            "recycle_archive": "GET /recycle/archive",
             "stats": "GET /stats",
         },
     }
@@ -637,6 +659,77 @@ def drill_fail_order():
         return peer._request("POST", f"{settings.central_url}/drill/fail-next-order", side="central")
     orders.arm_fail_next_order(db)
     return {"ok": True, "armed": True, "role": "central", "message": "下一次发单将失败一次，且原单/名单保留"}
+
+
+# ---------------------------------------------------------------- recycle (本库流水回收)
+@app.post("/recycle/jobs", tags=["90-流水回收"], summary="受理本库流水回收作业：保留最近 keep_recent(0..64) 条已提交流水")
+def recycle_start(body: dict[str, Any] = Body(default={"keep_recent": 0})):
+    keep = body.get("keep_recent", body.get("retain", body.get("keep", 0)))
+    try:
+        keep = int(keep)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "bad_keep_recent",
+                                                       "detail": f"keep_recent 必须是 0..{KEEP_RECENT_MAX} 的整数"})
+    return recycle.start_job(db, keep)
+
+
+@app.get("/recycle/jobs", tags=["90-流水回收"], summary="本库回收作业列表（含运行中作业与进度）")
+def recycle_jobs(limit: int = Query(50, ge=1, le=500)):
+    return recycle.list_jobs(db, limit)
+
+
+@app.get("/recycle/jobs/{job_id}", tags=["90-流水回收"], summary="按回收号查作业进度（重启续回用）")
+def recycle_job_get(job_id: str):
+    return recycle.get_job(db, job_id)
+
+
+@app.post("/recycle/jobs/{job_id}/advance", tags=["90-流水回收"],
+          summary="推进一个回收步（单事务；每步逐行访问≤64，返回实访问条数与进度；失败可凭原号重试）")
+def recycle_job_advance(job_id: str):
+    return recycle.advance_job(db, job_id)
+
+
+@app.post("/recycle/advance", tags=["90-流水回收"], summary="推进当前运行中的回收作业（无 id 便捷入口）")
+def recycle_advance_active():
+    jobs = recycle.list_jobs(db, 1)
+    running = jobs.get("running_job_ids") or []
+    if not running:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "no_running_recycle_job",
+                                                       "message": "本库没有进行中的回收作业"})
+    return recycle.advance_job(db, running[0])
+
+
+@app.post("/recycle", tags=["90-流水回收"], summary="受理并立即推进一步（等价 start + advance；body {keep_recent:0..64}）")
+def recycle_start_and_step(body: dict[str, Any] = Body(default={"keep_recent": 0})):
+    keep = body.get("keep_recent", body.get("retain", body.get("keep", 0)))
+    try:
+        keep = int(keep)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "bad_keep_recent",
+                                                       "detail": f"keep_recent 必须是 0..{KEEP_RECENT_MAX} 的整数"})
+    job = recycle.start_job(db, keep)
+    job["first_step"] = recycle.advance_job(db, job["job_id"])
+    return job
+
+
+@app.get("/recycle/archive", tags=["90-流水回收"], summary="查已回收流水的完整归档（逐行复制留档）")
+def recycle_archive(
+    limit: int = Query(100, ge=1, le=1000),
+    seq_from: int | None = Query(default=None),
+    seq_to: int | None = Query(default=None),
+):
+    return recycle.archive_list(db, limit, seq_from, seq_to)
+
+
+@app.post("/recycle/drill/fail-next-step", tags=["90-流水回收"],
+          summary="故障演练：让下一次 advance 在提交前失败一次（验证单步回滚、凭原号续推）")
+def recycle_drill_fail_step():
+    return recycle.arm_fail_next_step(db)
+
+
+@app.post("/admin/checkpoint", tags=["90-系统"], summary="合并本库 WAL（观测 freelist 页复用用，不计入回收预算）")
+def admin_checkpoint():
+    return recycle.checkpoint(db)
 
 
 # ---------------------------------------------------------------- cashier

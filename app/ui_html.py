@@ -107,6 +107,20 @@ CONSOLE_HTML = r"""<!doctype html>
     </div>
 
     <div class="card">
+      <h2>⑥ 本库流水回收（在各自库内独立进行）</h2>
+      <div class="step">
+        <label>保留最近几条已提交流水（0~64）</label>
+        <input id="keepRecent" type="number" value="8" min="0" max="64"/>
+        <button onclick="recycleStart()">受理回收作业 /recycle/jobs</button>
+        <button class="ghost" onclick="recycleAdvance()">推进一步（≤64 访问/步）</button>
+        <button class="ghost" onclick="recycleList()">查回收作业与进度</button>
+        <button class="ghost" onclick="recycleArchive()">查已回收归档</button>
+        <button class="ghost danger" onclick="recycleFailStep()">武装“下一步失败”</button>
+        <div class="muted">受理冻结窗口：开工后写入的流水全部保留；单步失败回滚，重启后凭回收号继续。</div>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>运维</h2>
       <button class="danger" onclick="resetBoth()">清空两边数据</button>
       <button class="ghost" onclick="health()">健康/版本</button>
@@ -163,6 +177,28 @@ const syncLatest   = () => req('POST', `${cb()}/sync`, {});
 const confirmLatest= () => req('POST', `${cb()}/orders/latest/confirm`, {});
 const resume       = () => req('POST', `${cb()}/resume`, {});
 const lostAck      = () => req('POST', `${cb()}/drill/lost-ack`, { product_id: pid() });
+
+// 流水回收走“相对路径”：在哪个节点的 /ui 打开，就回收哪个节点的本库
+const keepRecent   = () => {
+  const v = parseInt(document.getElementById('keepRecent').value || '0', 10);
+  return Math.min(64, Math.max(0, isNaN(v) ? 0 : v));
+};
+let currentRecycleJob = null;
+const recycleStart  = async () => {
+  const d = await req('POST', '/recycle/jobs', { keep_recent: keepRecent() });
+  if (d && d.job_id) currentRecycleJob = d.job_id;
+};
+const recycleAdvance = () => {
+  const id = currentRecycleJob;
+  if (!id) return out('请先受理一个回收作业（或用 /recycle/jobs 查回收号）', '提示');
+  return req('POST', `/recycle/jobs/${id}/advance`, {});
+};
+const recycleList   = async () => {
+  const d = await req('GET', '/recycle/jobs?limit=20');
+  if (d && d.jobs && d.jobs.length) currentRecycleJob = d.jobs[0].job_id;
+};
+const recycleArchive = () => req('GET', '/recycle/archive?limit=100');
+const recycleFailStep = () => req('POST', '/recycle/drill/fail-next-step', {});
 const health       = async () => {
   const a = await fetch(`${cb()}/health`).then(r=>r.json()).catch(e=>({error:String(e)}));
   const b = await fetch(`${sb()}/health`).then(r=>r.json()).catch(e=>({error:String(e)}));

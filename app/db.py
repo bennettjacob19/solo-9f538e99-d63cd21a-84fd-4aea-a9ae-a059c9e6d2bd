@@ -118,6 +118,45 @@ CREATE TABLE IF NOT EXISTS order_items (
     PRIMARY KEY (order_id, product_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
+
+-- 流水回收（GC）：作业台账。每边本库独立，旧卷靠 IF NOT EXISTS 直接建表可用。
+CREATE TABLE IF NOT EXISTS recycle_jobs (
+    job_id TEXT PRIMARY KEY,                    -- 回收号，如 RCV-000001
+    seq INTEGER NOT NULL UNIQUE,
+    keep_recent INTEGER NOT NULL,               -- 开工时指定保留的最近已提交流水条数 0..64
+    min_seq INTEGER NOT NULL,                   -- 开工时 change_log 最小 seq（扫描起点）
+    max_seq_at_start INTEGER NOT NULL,          -- 开工时 change_log 最大 seq
+    cutoff_seq INTEGER NOT NULL,                -- 仅 seq <= cutoff 的旧流水可回收；之后写入的 seq 更大，永不选中
+    cursor_seq INTEGER NOT NULL,                -- 下一个待扫描 seq（进度游标，随步提交）
+    eligible_count INTEGER NOT NULL DEFAULT 0,  -- 开工时冻结的可回收窗口行数
+    status TEXT NOT NULL DEFAULT 'running',     -- running | completed
+    step_count INTEGER NOT NULL DEFAULT 0,
+    rows_read INTEGER NOT NULL DEFAULT 0,       -- 累计逐行读取条数
+    rows_copied INTEGER NOT NULL DEFAULT 0,     -- 累计逐行复制（归档）条数
+    rows_deleted INTEGER NOT NULL DEFAULT 0,    -- 累计逐行删除条数
+    total_accesses INTEGER NOT NULL DEFAULT 0,  -- 累计实访问条数 = 读+复制+删
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+-- 被回收流水的完整归档（逐行复制，审计可查；不再计入 change_log 的版本推导）
+CREATE TABLE IF NOT EXISTS change_log_archive (
+    seq INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    order_id TEXT,
+    from_price_cents INTEGER,
+    to_price_cents INTEGER,
+    from_status TEXT,
+    to_status TEXT,
+    product_version INTEGER,
+    created_at TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    archived_at TEXT NOT NULL
+) WITHOUT ROWID;
 """
 
 
@@ -206,7 +245,9 @@ class Database:
                 "orders",
                 "repair_applies",
                 "digest_nodes",
+                "change_log_archive",
                 "change_log",
+                "recycle_jobs",
                 "products",
                 "meta",
             ):
@@ -237,8 +278,11 @@ class Database:
 
     @staticmethod
     def user_version(conn: sqlite3.Connection) -> int:
+        # user_version_floor 在流水回收开工事务内被抬到“当时最新 user seq”，
+        # 因此即使旧的 user 流水被逐行删除，人工改动版本也不会下降或回退。
+        floor = int(Database.get_meta(conn, "user_version_floor", "0") or 0)
         row = conn.execute("SELECT COALESCE(MAX(seq),0) AS m FROM change_log WHERE origin='user'").fetchone()
-        return int(row["m"] or 0)
+        return max(floor, int(row["m"] or 0))
 
     def versions(self) -> dict[str, int]:
         with self.read_tx() as conn:

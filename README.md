@@ -15,6 +15,9 @@
 - 中心确认（或续办核对台账）且发单后无其他改动，单据 `completed/restored`，收银才恢复查门店；
 - 待确认期间改价/下架一切照常，这些写操作不会自动换单；下一次成功核对发单时，**新单与名单在同一事务整体替换**；
 - 所有已提交状态（单据、名单、门店幂等台账、版本）都在 SQLite 卷中，重启不丢；
+- **本库流水回收（GC）**：在中心/门店各自的 `/docs` 受理本库回收作业，开工可指定保留最近 `0..64` 条已提交流水，
+  开工后写入的流水全部保留；受理与每步逐行访问（读+复制+逐行删除）合计 **≤64 条**，返回实访问条数与进度；
+  单步失败整步回滚、重启凭原回收号继续；回收不改全局版本与人工改动版本，腾出的 SQLite 页回 freelist 供本库后续写入复用；
 - 支持 `docker compose up --build` 一键启动，也支持裸机双进程 / 单进程方式。
 
 ---
@@ -185,7 +188,51 @@ curl -s -X POST $C/drill/fail-next-order -d '{}'  # 武装“下一次发单失�
 
 ---
 
-## 5. HTTP 接口速查
+## 5. 本库流水回收（GC）
+
+中心与门店的 `change_log` 报价流水会随改价持续累积。两边各自提供**只回收本库**的作业接口
+（在中心或门店任一方的 `/docs` 调用都只作用于当前这一个 SQLite 库，互不影响）。
+
+### 5.1 规则与预算
+
+- 开工 `POST /recycle/jobs`，body `{"keep_recent": N}`，`N ∈ [0,64]`：保留**开工时点**最近 N 条
+  已提交流水；可回收窗口在开工事务内冻结（`seq <= 当时最大seq - N`）。**开工后写入的流水 seq 更大，
+  永远落在窗口之外，全部保留**，回收期间改价/补写照常。
+- 每条被回收的流水在同一事务内经历 逐行读取(1) + 逐行复制到归档表(1) + 逐行删除(1) = **3 次逐行访问**；
+  每步最多处理 `floor(64/3)=21` 条（21×3=63 ≤ 64）。受理只走 `MIN/MAX` 索引、不逐行扫描，逐行访问计 0。
+  响应给出 `step.accesses`、`access_breakdown{read,copy,delete}` 与累计 `total_accesses`、进度 `progress_pct`。
+- 推进 `POST /recycle/jobs/{回收号}/advance`：单事务读→归档→删；任一步失败整体回滚，
+  **该步开始前的流水与进度原样保留**，故障开关（`/recycle/drill/fail-next-step`）可演练此路径。
+- 作业与游标、计数全部落盘（表 `recycle_jobs`），重启后凭**原回收号**继续；同库同时只允许一个 running 作业。
+- 删除是普通 `DELETE`（不 VACUUM、不改页大小）：页回到 SQLite **freelist**，供本库后续写入复用；
+  归档写入也优先消费这些空闲页。`GET /stats` 的 `sqlite_pages.freelist_pages/reusable_pages` 可观测，
+  `POST /admin/checkpoint` 可合并 WAL 便于观察。
+- 回收**不写 `global_version`**；人工改动版本由 meta 中的 `user_version_floor`（开工事务内抬到当时最新
+  user seq）顶住，`user_version = max(floor, MAX(seq WHERE origin='user'))`，旧 user 流水删尽也不下降。
+- 旧卷直接可用：新表 `recycle_jobs / change_log_archive` 用 `CREATE TABLE IF NOT EXISTS` 在建库时自动补齐。
+
+### 5.2 30 秒演练
+
+```bash
+C=http://localhost:8000; S=http://localhost:8001
+# 造一些流水后，在中心本库受理（保留最近 8 条）
+curl -s -X POST $C/recycle/jobs -H 'Content-Type: application/json' -d '{"keep_recent":8}'
+#   -> {job_id:"RCV-000001", eligible_count:.., accept_accesses:0, rows_per_step:21, ...}
+# 逐次推进（每步实访问 <=64），直到 completed=true
+curl -s -X POST $C/recycle/jobs/RCV-000001 -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true
+curl -s -X POST $C/recycle/jobs/RCV-000001/advance
+# 查进度 / 归档 / 可复用页
+curl -s $C/recycle/jobs
+curl -s "$C/recycle/archive?limit=50"
+curl -s $C/stats        # sqlite_pages.freelist_pages, counts.change_log / change_log_archive
+```
+
+回收清空旧流水后，单据语义不变：发单后任一边另有人工改动，`/sync` 仍 `skipped`、收银仍查中心；
+已全部补写且发单后无人工改动的原单，确认后照常恢复查门店（见冒烟用例 [11]）。
+
+---
+
+## 6. HTTP 接口速查
 
 两个服务暴露同一套 app（按 `ROLE` 启用本地库或跨边转发），常用路径如下（另有大量别名）：
 
@@ -202,6 +249,8 @@ curl -s -X POST $C/drill/fail-next-order -d '{}'  # 武装“下一次发单失�
 | 门店补写台账 | `GET /orders/{oid}/ledger`、`GET /internal/repair/{oid}` |
 | 收银对单 | `GET /cashier?ids=`、`/cashier/sheet`、`/cashier/item/{id}`、`POST /cashier/check` |
 | 故障演练 | `POST /drill/lost-ack`、`POST /drill/fail-next-order` |
+| 本库流水回收 | `POST /recycle/jobs`、`POST /recycle/jobs/{id}/advance`、`GET /recycle/jobs`、`GET /recycle/archive` |
+| 回收故障演练 / 页观测 | `POST /recycle/drill/fail-next-step`、`POST /admin/checkpoint`、`GET /stats` |
 | 摘要观察 | `GET /digest/root`、`GET /digest/product/{id}`、`GET /stats` |
 | 运维 | `GET /`（接口索引）、`GET /ui`（演练台）、`/docs`、`/health`、`/version`、`POST /admin/reset` |
 
@@ -212,7 +261,7 @@ curl -s -X POST $C/drill/fail-next-order -d '{}'  # 武装“下一次发单失�
 
 ---
 
-## 6. 配置 / 环境变量
+## 7. 配置 / 环境变量
 
 | 变量 | compose 默认 | 说明 |
 |---|---|---|
@@ -225,7 +274,7 @@ curl -s -X POST $C/drill/fail-next-order -d '{}'  # 武装“下一次发单失�
 
 ---
 
-## 7. 自动化验收脚本
+## 8. 自动化验收脚本
 
 [`scripts/smoke_e2e.py`](scripts/smoke_e2e.py) 是零测试框架依赖的端到端脚本
 （使用 `httpx`，会真实 kill/重启两边进程），覆盖本 README 中全部硬规则：
@@ -236,25 +285,28 @@ DATA_ROOT=/tmp/gsb_e2e scripts/dev_services.sh start all
 python3 scripts/smoke_e2e.py
 ```
 
-最近一次运行：`PASS=67 FAIL=0`，所有核对场景实测 `reads_total ≤ 226`
-（4096 全量分歧的提前中止场景为 98），均 `< 512`。
+最近一次运行：`PASS=113 FAIL=0`，所有核对场景实测 `reads_total ≤ 226`
+（4096 全量分歧的提前中止场景为 98），均 `< 512`；回收场景实测每步逐行访问 `≤63 < 64`。
+其中用例 [8]~[11] 专门覆盖流水回收：保留窗口/逐行预算、单步失败回滚与重启续号、
+SQLite freelist 页复用、以及清空旧流水后的补同步跳过与恢复语义。
 
 ---
 
-## 8. 目录结构
+## 9. 目录结构
 
 ```
 app/
-  config.py       # 环境配置与常量(4096/3/512/16)
-  db.py           # SQLite、WAL/FULL、事务、快照会话
+  config.py       # 环境配置与常量(4096/3/512/16/回收64)
+  db.py           # SQLite、WAL/FULL、事务、快照会话、回收表结构、user_version_floor
   digests.py      # 16叉摘要树：哈希、路径重建、点查
   utils.py        # 价格换算、side 归一、序列化
-  service.py      # 本边商品写、幂等条件补写、台账、freshness
+  service.py      # 本边商品写、幂等条件补写、台账、freshness、统计(含 freelist)
   orders.py       # 单据/名单事务、原子换单、序列化
   peer.py         # 中心<->门店 httpx 客户端
+  recycle.py      # 本库流水回收：受理/逐行推进/回滚续号/归档/freelist 观测
   orchestrator.py # 核对DFS/发单、skip、resume/confirm、丢ACK、收银路由
-  main.py         # FastAPI 路由与全部别名
-  ui_html.py      # /ui 单页演练台
+  main.py         # FastAPI 路由与全部别名（含 /recycle/*）
+  ui_html.py      # /ui 单页演练台（含流水回收卡片）
 main.py           # `python main.py` 双进程启动器 / `uvicorn main:app`
 central.py/store.py  # `uvicorn central:app` / `uvicorn store:app` 便捷垫片
 scripts/dev_services.sh

@@ -288,6 +288,265 @@ def test_lost_ack_restart_resume_no_overwrite() -> None:
     check("301 最终对齐中心59.9", a301c["price_cents"] == 5990, a301c)
 
 
+def _drive_recycle(base: str, job_id: str, max_steps: int = 500) -> dict:
+    last = {}
+    for _ in range(max_steps):
+        r = httpx.post(f"{base}/recycle/jobs/{job_id}/advance", timeout=30)
+        assert r.status_code == 200, r.text
+        last = r.json()
+        if last.get("completed"):
+            return last
+    raise AssertionError(f"recycle job {job_id} did not complete within {max_steps} steps")
+
+
+def test_recycle_basic_budget_versions() -> None:
+    print("\n[8] 流水回收：保留窗口/逐行预算64/版本不变/归档完整/开工后写入保留")
+    reset_all()
+    # 中心 50 条、门店 30 条已提交流水
+    for i in range(1, 51):
+        httpx.post(f"{CENTRAL}/products/{i}/price", json={"price": f"{i}.11"}, timeout=15)
+    for i in range(1, 31):
+        httpx.post(f"{STORE}/products/{i}/price", json={"price": f"{i}.22"}, timeout=15)
+
+    cv0 = httpx.get(f"{CENTRAL}/version", timeout=10).json()
+    sv0 = httpx.get(f"{STORE}/version", timeout=10).json()
+
+    # 非法保留数被拒
+    bad1 = httpx.post(f"{CENTRAL}/recycle/jobs", json={"keep_recent": 65}, timeout=10)
+    bad2 = httpx.post(f"{CENTRAL}/recycle/jobs", json={"keep_recent": -1}, timeout=10)
+    check("keep_recent=65 被拒", bad1.status_code == 400 and bad1.json().get("error") == "bad_keep_recent", bad1.text)
+    check("keep_recent=-1 被拒", bad2.status_code == 400, bad2.status_code)
+
+    # 中心：保留最近 4 条 -> 可回收 46 条
+    r = httpx.post(f"{CENTRAL}/recycle/jobs", json={"keep_recent": 4}, timeout=15)
+    check("受理回收作业 200", r.status_code == 200, r.text[:300])
+    job = r.json()
+    cjid = job["job_id"]
+    check("回收号形如 RCV-xxxxxx", cjid.startswith("RCV-"), cjid)
+    check("受理逐行访问=0", job.get("accept_accesses") == 0, job.get("accept_accesses"))
+    check("冻结窗口=46 条", job.get("eligible_count") == 46, job.get("eligible_count"))
+    check("每步上限21行/每行3访问", job.get("rows_per_step") == 21 and job.get("accesses_per_row") == 3, job)
+
+    # 受理后、推进前，中心再写一条（开工后写入，必须保留且不在窗口内）
+    mid_write = httpx.post(f"{CENTRAL}/products/999/price", json={"price": 7.77}, timeout=10).json()
+    cv_mid = httpx.get(f"{CENTRAL}/version", timeout=10).json()
+    check("开工后写入仍正常推进全局版本", cv_mid["global_version"] == cv0["global_version"] + 1, cv_mid)
+    check("回收期间单商品写入仍<=16行", int(mid_write.get("row_writes", 99)) <= 16, mid_write.get("write_stats"))
+    check("回收期间摘要写仍=4", mid_write.get("digest_writes") == 4, mid_write.get("digest_writes"))
+
+    # 同库第二个运行中作业冲突
+    conflict = httpx.post(f"{CENTRAL}/recycle/jobs", json={"keep_recent": 0}, timeout=10)
+    check("运行中再受理 -> 409", conflict.status_code == 409 and conflict.json().get("error") == "recycle_job_already_running",
+          conflict.status_code)
+
+    # 逐步推进并校验每步预算；中途穿插改价（回收期间照常改价）
+    step_access_max = 0
+    last = None
+    interleaved = False
+    for n in range(100):
+        if n == 1:
+            iw = httpx.post(f"{CENTRAL}/products/888/price", json={"price": 3.33}, timeout=10).json()
+            check("回收推进中穿插改价<=16行", int(iw.get("row_writes", 99)) <= 16, iw.get("row_writes"))
+            interleaved = True
+        rr = httpx.post(f"{CENTRAL}/recycle/jobs/{cjid}/advance", timeout=20)
+        last = rr.json()
+        step_access_max = max(step_access_max, last["step"]["accesses"])
+        if last["completed"]:
+            break
+    check("已验证回收中途穿插改价", interleaved)
+    check("作业完成", last["completed"] is True, last.get("status"))
+    check("每步逐行访问<=64", step_access_max <= 64, step_access_max)
+    check("累计删除=窗口46", last["rows_deleted"] == 46, last["rows_deleted"])
+    check("累计读=复制=删", last["rows_read"] == last["rows_copied"] == last["rows_deleted"] == 46,
+          (last["rows_read"], last["rows_copied"], last["rows_deleted"]))
+    check("累计实访问=读+复制+删=138", last["total_accesses"] == 46 * 3, last["total_accesses"])
+    check("进度100%", last["progress_pct"] == 100.0, last["progress_pct"])
+
+    # change_log 只剩“保留4条 + 开工后写入(999) + 推进中穿插(888)”= 6 条；归档 46 条
+    st = httpx.get(f"{CENTRAL}/stats", timeout=10).json()
+    check("change_log 剩余6条（保留4+开工后2）", st["counts"]["change_log"] == 6, st["counts"])
+    check("归档46条", st["counts"]["change_log_archive"] == 46, st["counts"]["change_log_archive"])
+    arc = httpx.get(f"{CENTRAL}/recycle/archive?limit=1000", timeout=15).json()
+    check("归档可逐条查询且共46", arc["archive_total"] == 46 and len(arc["entries"]) == 46, arc["archive_total"])
+
+    # 版本：global/user 均不因回收下降（开工后又写过 2 条 user：999 与穿插的 888）
+    cv1 = httpx.get(f"{CENTRAL}/version", timeout=10).json()
+    check("回收不改全局版本（相对最后一次正常写入）", cv1["global_version"] == cv0["global_version"] + 2, (cv0, cv1))
+    check("人工改动版本不下降且与全局一致", cv1["user_version"] >= cv_mid["user_version"] and cv1["user_version"] == cv1["global_version"],
+          (cv_mid, cv1))
+
+    # 完成后再推进 -> 409
+    again = httpx.post(f"{CENTRAL}/recycle/jobs/{cjid}/advance", timeout=10)
+    check("完成后推进报409", again.status_code == 409 and again.json().get("error") == "recycle_job_not_running",
+          again.status_code)
+
+    # 门店独立回收 keep=0：30 条全部回收，user_version 靠 floor 不跌到 0
+    sj = httpx.post(f"{STORE}/recycle/jobs", json={"keep_recent": 0}, timeout=15).json()
+    slast = _drive_recycle(STORE, sj["job_id"])
+    check("门店全量回收完成", slast["rows_deleted"] == 30 and slast["completed"], (slast["rows_deleted"], slast["completed"]))
+    sv1 = httpx.get(f"{STORE}/version", timeout=10).json()
+    check("清空旧流水后人工版本仍=30（floor 顶住）", sv1["user_version"] == 30 and sv1["global_version"] == 30, sv1)
+    sst = httpx.get(f"{STORE}/stats", timeout=10).json()
+    check("门店 change_log 清空", sst["counts"]["change_log"] == 0, sst["counts"]["change_log"])
+    # 回收后新写入正常，版本在原基础上继续涨
+    httpx.post(f"{STORE}/products/888/price", json={"price": 1.23}, timeout=10)
+    sv2 = httpx.get(f"{STORE}/version", timeout=10).json()
+    check("回收后写入版本续涨到31", sv2["global_version"] == 31 and sv2["user_version"] == 31, sv2)
+
+
+def test_recycle_step_failure_and_restart_resume() -> None:
+    print("\n[9] 回收单步失败回滚 + 重启后凭原回收号继续")
+    reset_all()
+    for i in range(1, 101):
+        httpx.post(f"{CENTRAL}/products/{i}/price", json={"price": f"{i}.7"}, timeout=15)
+    j = httpx.post(f"{CENTRAL}/recycle/jobs", json={"keep_recent": 0}, timeout=15).json()
+    jid = j["job_id"]
+    s1 = httpx.post(f"{CENTRAL}/recycle/jobs/{jid}/advance", timeout=20).json()
+    cursor1, log1, step1 = s1["cursor_seq"], s1["change_log_rows_now"], s1["step_count"]
+    check("第一步推进21行", s1["step"]["rows_deleted"] == 21, s1["step"])
+
+    # 武装下一步失败
+    arm = httpx.post(f"{CENTRAL}/recycle/drill/fail-next-step", json={}, timeout=10)
+    check("失败开关武装", arm.status_code == 200 and arm.json().get("armed") is True, arm.text)
+    rf = httpx.post(f"{CENTRAL}/recycle/jobs/{jid}/advance", timeout=20)
+    check("失败步返回500", rf.status_code == 500 and rf.json().get("error") == "recycle_step_failed", rf.status_code)
+    job = httpx.get(f"{CENTRAL}/recycle/jobs/{jid}", timeout=10).json()
+    check("失败后进度回到该步开始前", job["cursor_seq"] == cursor1 and job["step_count"] == step1,
+          (job["cursor_seq"], cursor1, job["step_count"]))
+    check("失败后流水条数不变", job["change_log_rows_now"] == log1, (job["change_log_rows_now"], log1))
+
+    if DO_RESTART:
+        restart("central")
+
+    # 凭原回收号继续
+    job2 = httpx.get(f"{CENTRAL}/recycle/jobs/{jid}", timeout=10).json()
+    check("重启后回收号与进度仍在", job2["job_id"] == jid and job2["cursor_seq"] == cursor1, (job2["job_id"], job2["cursor_seq"]))
+    last = _drive_recycle(CENTRAL, jid)
+    check("续推后全部完成", last["completed"] and last["rows_deleted"] == 100, (last["completed"], last["rows_deleted"]))
+    st = httpx.get(f"{CENTRAL}/stats", timeout=10).json()
+    check("流水清空归档100", st["counts"]["change_log"] == 0 and st["counts"]["change_log_archive"] == 100, st["counts"])
+    v = httpx.get(f"{CENTRAL}/version", timeout=10).json()
+    check("版本仍=100不被回收改变", v["global_version"] == 100 and v["user_version"] == 100, v)
+
+
+def test_recycle_page_reuse() -> None:
+    print("[10] 回收腾出的 SQLite 页供本库后续写入复用（fresh 库 freelist 生命周期）")
+    # 用独立临时库走真实 Database/recycle/sqlite 栈，避免共享卷上历史 freelist 干扰；
+    # 断言引擎级保证：DELETE 把页放回 freelist，后续 INSERT 复用，page_count 不增长（无需 VACUUM）。
+    code = r'''
+import os, sqlite3, tempfile, sys
+sys.path.insert(0, %r)
+from app.db import Database
+from app import recycle
+from app.service import apply_user_mutation
+
+d = tempfile.mkdtemp()
+dbobj = Database(path=os.path.join(d, "fresh.db"))
+
+def pages():
+    conn = sqlite3.connect(dbobj.path)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    pc = int(conn.execute("PRAGMA page_count").fetchone()[0])
+    fl = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+    conn.close()
+    return pc, fl
+
+# 1) 应用回收路径：fresh 库 N 条 -> 全量回收 -> 同商品再写 N 条
+N = 300
+for i in range(1, N + 1):
+    apply_user_mutation(dbobj, i, "price", price="1.9")
+p0 = pages()
+jid = recycle.start_job(dbobj, 0)["job_id"]
+while True:
+    r = recycle.advance_job(dbobj, jid)
+    if r["completed"]:
+        break
+p1 = pages()
+for i in range(1, N + 1):
+    apply_user_mutation(dbobj, i, "price", price="2.3")
+p2 = pages()
+print("APP", p0, p1, p2)
+assert p0[1] == 0, "fresh 库初始不应有 freelist"
+assert p2[1] <= p1[1], "回收后再写入必须消费（而非累积）freelist 页"
+
+# 2) 引擎级直接证据：同一张表 插入->逐行删除->重新插入，页数恒定、freelist 0->k->0
+conn = sqlite3.connect(dbobj.path)
+conn.execute("CREATE TABLE probe(seq INTEGER PRIMARY KEY, payload TEXT)")
+def pp():
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return (int(conn.execute("PRAGMA page_count").fetchone()[0]),
+            int(conn.execute("PRAGMA freelist_count").fetchone()[0]))
+for i in range(500):
+    conn.execute("INSERT INTO probe VALUES(?,?)", (i, "p" * 60))
+conn.commit()
+a = pp()
+conn.execute("DELETE FROM probe"); conn.commit()
+m = pp()
+for i in range(500):
+    conn.execute("INSERT INTO probe VALUES(?,?)", (i, "p" * 60))
+conn.commit()
+z = pp()
+print("PROBE", a, m, z)
+assert a[1] == 0 and m[1] > 0 and z[1] == 0, (a, m, z)
+assert z[0] == m[0], "重新插入复用了 freelist，文件页数不应增长"
+print("PAGE_REUSE_OK")
+''' % str(ROOT)
+    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=180)
+    print("   ", p.stdout.strip().replace("\n", " | "))
+    check("fresh 库页复用探针通过", p.returncode == 0 and "PAGE_REUSE_OK" in p.stdout, p.stderr[-800:])
+
+    # HTTP 侧：统计接口暴露 freelist/reusable 页字段且为非负整数
+    st = httpx.get(f"{STORE}/stats", timeout=10).json()
+    sp = st.get("sqlite_pages", {})
+    check("stats 暴露 freelist/reusable 页", isinstance(sp.get("freelist_pages"), int) and sp.get("reusable_pages") == sp.get("freelist_pages"), sp)
+    check("stats 含 change_log/archive 计数", "change_log" in st["counts"] and "change_log_archive" in st["counts"], st["counts"])
+
+
+def test_recycle_keeps_order_sync_semantics() -> None:
+    print("[11] 清空旧流水后：发单后有人工改动仍跳过；干净单确认后恢复查门店")
+    reset_all()
+    # 先造一批历史流水并在两边都回收清空
+    for i in (401, 402, 403):
+        httpx.post(f"{CENTRAL}/products/{i}/price", json={"price": 10.0}, timeout=10)
+        httpx.post(f"{STORE}/products/{i}/price", json={"price": 10.0}, timeout=10)
+    for base in (CENTRAL, STORE):
+        jj = httpx.post(f"{base}/recycle/jobs", json={"keep_recent": 0}, timeout=15).json()
+        _drive_recycle(base, jj["job_id"])
+    gv = {b: httpx.get(f"{b}/version", timeout=10).json() for b in (CENTRAL, STORE)}
+    check("回收后两边版本保留（非0）", gv[CENTRAL]["user_version"] == 3 and gv[STORE]["user_version"] == 3, gv)
+
+    # 场景A：发单后中心有人工改动 -> sync 必须 skipped，收银仍查中心
+    httpx.post(f"{STORE}/products/501/price", json={"price": 15.0}, timeout=10)
+    httpx.post(f"{CENTRAL}/products/501/price", json={"price": 19.9}, timeout=10)
+    oid = httpx.post(f"{CENTRAL}/reconcile", json={}, timeout=30).json()["order"]["id"]
+    httpx.post(f"{CENTRAL}/products/501/price", json={"price": 25.0}, timeout=10)  # 发单后人工改动
+    sy = httpx.post(f"{CENTRAL}/sync", json={}, timeout=30).json()
+    check("旧流水清空后人工改动仍触发 skipped", sy.get("skipped") is True, sy.get("skip_reason"))
+    cap = httpx.get(f"{CENTRAL}/cashier", params={"ids": "501"}, timeout=15).json()
+    check("skipped 单收银仍查中心", cap["items"][0]["source"] == "central", cap["items"][0])
+    o = httpx.get(f"{CENTRAL}/orders/{oid}", timeout=10).json()
+    check("原单保留 pending", o["status"] == "pending", o["status"])
+
+    # 场景B：全新干净单，发单后无人工改动 -> 补同步完成，确认后收银恢复查门店
+    reset_all()
+    for base in (CENTRAL, STORE):
+        jj = httpx.post(f"{base}/recycle/jobs", json={"keep_recent": 0}, timeout=15)
+        if jj.status_code == 200:
+            _drive_recycle(base, jj.json()["job_id"])
+    httpx.post(f"{STORE}/products/601/price", json={"price": 12.0}, timeout=10)
+    httpx.post(f"{CENTRAL}/products/601/price", json={"price": 18.0}, timeout=10)
+    rec = httpx.post(f"{CENTRAL}/reconcile", json={}, timeout=30).json()
+    check("清空流水后仍可正常核对发单", rec.get("issued") is True, rec.get("error"))
+    sy2 = httpx.post(f"{CENTRAL}/sync", json={}, timeout=30).json()
+    check("干净单补同步完成并恢复门店", sy2.get("restored") is True and sy2.get("cashier_source") == "store",
+          (sy2.get("restored"), sy2.get("cashier_source")))
+    cap2 = httpx.get(f"{CENTRAL}/cashier", params={"ids": "601"}, timeout=15).json()
+    check("确认后收银查门店", cap2["items"][0]["source"] == "store", cap2["items"][0])
+    sa = httpx.get(f"{STORE}/products/601/actual", timeout=10).json()
+    check("门店已补成中心价18.0", sa["price_cents"] == 1800, sa)
+
+
 def test_massive_divergence_budget() -> None:
     print("\n[7] 大量差异下快速中止且读数 <=512（直接用应用层灌 4096 商品）")
     reset_all()
@@ -321,6 +580,10 @@ def main() -> int:
     test_too_many_and_issue_failure_keep_order()
     test_lost_ack_restart_resume_no_overwrite()
     test_massive_divergence_budget()
+    test_recycle_basic_budget_versions()
+    test_recycle_step_failure_and_restart_resume()
+    test_recycle_page_reuse()
+    test_recycle_keeps_order_sync_semantics()
 
     print("\n" + "=" * 68)
     print(f"PASS={passes}  FAIL={len(failures)}  max_reads_seen={max_reads_seen} (budget 512)")
