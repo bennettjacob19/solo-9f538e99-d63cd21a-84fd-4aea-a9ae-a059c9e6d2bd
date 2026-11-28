@@ -1,0 +1,41 @@
+name: gsb-price-reconcile
+
+services:
+  central:
+    build: .
+    image: gsb-price-reconcile:latest
+    container_name: gsb-central
+    environment:
+      ROLE: central
+      DATA_DIR: /data
+      CENTRAL_URL: http://central:8000
+      STORE_URL: http://store:8000
+      ALLOW_RESET: "1"
+    volumes:
+      - central-data:/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  store:
+    build: .
+    image: gsb-price-reconcile:latest
+    container_name: gsb-store
+    environment:
+      ROLE: store
+      DATA_DIR: /data
+      CENTRAL_URL: http://central:8000
+      STORE_URL: http://store:8000
+      ALLOW_RESET: "1"
+    volumes:
+      - store-data:/data
+    ports:
+      - "8001:8000"
+    depends_on:
+      central:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  central-data:
+  store-data:
